@@ -66,7 +66,9 @@ function fakeOrb({ id, name }) {
 }
 const STORE = new Map();
 let wildOffline = false;                               // writes to the Wilds' pages fail (the store out of reach)
+let wildLists = 0;                                     // how many times the Wilds' pages were listed
 function storeOp(op, k, v, x) {
+  if (op === 'list' && String(k).startsWith('w:')) wildLists++;
   if (wildOffline && (op === 'merge' || op === 'set') && String(k).startsWith('w:')) throw new Error('offline');
   const cur = STORE.has(k) ? structuredClone(STORE.get(k)) : null;
   if (op === 'get') return cur;
@@ -179,8 +181,9 @@ const WILD_CONTROLS = [['#blocksBtn', '#bMenu', '#bEmote', '#camBtn', '#muteBtn'
   ['#lTop', '#wTop', '#chips', '#hearts', '#food', '#hotbar', '#orbDock']];
 // ...and with a tip, a banner or a toast up, those too (nothing may sit on them, nor they on each other)
 const WITH_POPS = [WILD_CONTROLS[0], [...WILD_CONTROLS[1], '#tip', '#banner', '#toast']];
-/** Until the tip, the banner and the toast are done fading in or out (mid-fade, one that's on its way out still counts). */
-const settled = (page) => page.waitForFunction(() => ['tip', 'banner', 'toast'].every((id) => ['0', '1'].includes(getComputedStyle(document.getElementById(id)).opacity)), null, { timeout: 5000 }).catch(() => {});
+/** Until the tip, the banner and the toast are done fading in or out (mid-fade, one that's on its way out still counts;
+ *  and a fade that hasn't begun isn't done: a slow machine may not have drawn a frame since it was asked for). */
+const settled = (page) => page.waitForFunction(() => ['tip', 'banner', 'toast'].every((id) => { const el = document.getElementById(id); return ['0', '1'].includes(getComputedStyle(el).opacity) && !el.getAnimations().length; }), null, { timeout: 5000 }).catch(() => {});
 const auditPops = async (page) => { await settled(page); return auditControls(page, WITH_POPS); };
 const HAVEN_TIP = 'Welcome to <b>Haven</b> — talk to the keepers, then walk out through a gate into the <b>Wilds</b>';
 const orbDock = (page) => page.evaluate(() => {
@@ -346,6 +349,8 @@ try {
     await P.reload(); await waitWild(P);
     await P.waitForFunction(() => window.__oc.wsave.loaded, null, { timeout: 30000 });
     ok(await P.evaluate((e) => window.__oc.getB(e.x, e.y, e.z) === 0, edit), 'after a reload, the block you broke is still gone');
+    { const soon = await P.evaluate(() => window.__oc.wsave.due - window.__oc.game.time);
+      ok(soon > 0 && soon <= 110, `the first read of the Wilds' changes is followed by another within two minutes (${Math.round(soon)} s)`); }
     // an older season's page in the same area: counts as empty, and the next change there starts it over
     const area = `${(edit.x + 3) >> 4}:${edit.z >> 4}`, [cx, cz] = area.split(':').map(Number), oldKey = `w:${cx >> 1}:${cx}:${cz}:0`;
     STORE.set(oldKey, { _s: '2020-01', [(((edit.x + 3) & 15) + 16 * ((edit.z & 15) + 16 * (edit.y + 6))).toString(36)]: 4 });
@@ -360,6 +365,26 @@ try {
     }, edit);
     const after = STORE.get(oldKey);
     ok(stale.ghost !== 4 && after?._s === edit.season && !Object.values(after).includes(4), 'a page from an earlier season counts as empty, and the next change there starts it over');
+    // read again only when something may have been missed: when the next read is due (two minutes after coming in, then
+    // every ten, and after the tab was hidden), and every two minutes while someone is in another room of the Wilds
+    {
+      const reads = async (how) => {
+        const n = wildLists;
+        await P.evaluate(async (how) => {
+          const o = window.__oc, far = { id: 'far:1', state: { v: JSON.parse(o.net.wpublished).v, md: 'w', r: 'wild-elsewhere' } };
+          if (how === 'apart') o.net.wpeers.set(far.id, far);
+          if (how === 'due') o.wsave.due = 0;
+          if (how === 'back') document.dispatchEvent(new Event('visibilitychange'));   // the tab shows again
+          o.wsave.rt = 0;                                                // the two minutes are up
+          await new Promise((r) => setTimeout(r, 1500));
+          o.net.wpeers.delete(far.id);
+        }, how);
+        return wildLists - n;
+      };
+      const due = await P.evaluate(() => window.__oc.wsave.due - window.__oc.game.time);
+      const quiet = await reads(), apart = await reads('apart'), dueNow = await reads('due'), back = await reads('back'), quietAgain = await reads();
+      ok(due > 300 && !quiet && apart === 6 && dueNow === 6 && back === 6 && !quietAgain, `the Wilds' changes are read again when due, after the tab was hidden, and while someone is in another room, not every two minutes (${JSON.stringify({ due: Math.round(due), quiet, apart, dueNow, back, quietAgain })})`);
+    }
     // the store out of reach: a block broken just before a reload stays broken (kept on the device, sent once it can be),
     // so what it gave can't be had again by mining it again
     wildOffline = true;

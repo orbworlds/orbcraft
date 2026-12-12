@@ -4218,7 +4218,7 @@ async function enterWild(o = {}) {
       for (const [ck, b] of Object.entries(cells)) if (cellOk(area, ck, b)) { const i = parseInt(ck, 36); setB(cx * 16 + (i % 16), Math.floor(i / 256), cz * 16 + (Math.floor(i / 16) % 16), num(b) | 0); }
     }
     wildLights();
-    Object.assign(wsave, { cur: new Map(), stale: new Map(), live: new Map(), loaded: false, shown: false, loadedAt: -99, full: false, season });
+    Object.assign(wsave, { cur: new Map(), stale: new Map(), live: new Map(), loaded: false, shown: false, rt: 120, due: 0, full: false, season });
     leaveWildRoom(); net.rbags.clear();
   }
   game.enteredAt = game.time;
@@ -5004,7 +5004,7 @@ async function flushSave() {
 // Like the build island's: one merged key per 16×16 area and page ("w:<cx>>1>:<cx>:<cz>:<page>" → { _s: WILDS,
 // cell: block }), listed two columns of areas at a time. A page says which island it's from: one from another (the
 // monthly islands the Wilds used to grow) counts as empty, and the first write there starts it over.
-const wsave = { pending: new Map(), flying: new Map(), cur: new Map(), stale: new Map(), live: new Map(), t: 0, lt: 0, rt: 120, busy: false, loaded: false, loadedAt: -99, shown: false, loading: false, backoff: 0, lback: 0, full: false, season: '' };
+const wsave = { pending: new Map(), flying: new Map(), cur: new Map(), stale: new Map(), live: new Map(), t: 0, lt: 0, rt: 120, busy: false, loaded: false, due: 0, shown: false, loading: false, backoff: 0, lback: 0, full: false, season: '' };
 const wkey = (area, page) => { const [cx, cz] = area.split(':'); return `w:${+cx >> 1}:${cx}:${cz}:${page}`; };
 function queueWildSave(x, y, z, b) {
   if (!save.ok) return;
@@ -5014,7 +5014,10 @@ function queueWildSave(x, y, z, b) {
   m[cellKey(x, y, z)] = b;
 }
 const wPendingCell = (x, y, z) => { const a = areaOf(x, z), k = cellKey(x, y, z); return k in (wsave.pending.get(a) || {}) || k in (wsave.flying.get(a) || {}); };
-/** This season's changes to the Wilds, onto the island (the first time, and every two minutes after: other rooms' too). */
+/** Whether someone is in another room of the Wilds than ours (a room holds CONFIG.wild.roomCap people). */
+const wildApart = () => [...net.wpeers.values()].some((p) => p.state?.v === NETV && p.state.md === 'w' && typeof p.state.r === 'string' && p.state.r !== net.wrName);
+/** This season's changes to the Wilds, onto the island: the first time, and again whenever some may have been missed
+ *  (wildSaveTick). */
 async function loadWildEdits() {
   if (!save.ok || wsave.loading || world.kind !== 'wild') return 0;
   wsave.loading = true;
@@ -5046,7 +5049,8 @@ async function loadWildEdits() {
       if (setBlock(x, y, z, bb, true)) n++;
     }
     if (n) for (const i of [...world.lights]) if (vox[i] !== B.TORCH && vox[i] !== B.LAMP) world.lights.delete(i);
-    wsave.loaded = true; wsave.loadedAt = game.time; wsave.shown = true;
+    // the next read whatever happens: two minutes after the first (what others were still saving as we came in), then every ten
+    wsave.due = game.time + (wsave.loaded ? 590 : 110); wsave.loaded = true; wsave.shown = true;
     return n;
   } finally {
     wsave.loading = false;
@@ -5060,7 +5064,9 @@ function wildSaveTick(dt) {
   if (world.kind === 'wild') {
     wsave.lt -= dt; wsave.rt -= dt;
     if (!wsave.shown && !wsave.loading && wsave.lt <= 0) { wsave.lt = 3 + wsave.lback; void loadWildEdits().then(() => (wsave.lback = 0), () => (wsave.lback = Math.min(30, wsave.lback * 2 + 3))); }
-    if (wsave.rt <= 0 && !wsave.loading) { wsave.rt = 120; void loadWildEdits().catch(() => 0); }
+    // What our room changes comes live, so the store is read again only now and then (wsave.due: a message can get
+    // lost). Another room's changes never come live: while someone is in one, it is read every two minutes.
+    if (wsave.rt <= 0 && !wsave.loading) { wsave.rt = 120; if (wildApart() || game.time >= wsave.due) void loadWildEdits().catch(() => 0); }
   }
   if (wsave.t > 0 || wsave.busy || wsave.loading) return;
   if (wsave.live.size > 4000) for (const [i, t] of wsave.live) if (t < game.time - 20) wsave.live.delete(i);
@@ -6644,6 +6650,7 @@ function boot() {
     const hidden = document.hidden;
     sound.suspend(hidden);
     if (hidden) saveAll();
+    else wsave.due = 0;                  // back: a hidden tab hears nothing, so the Wilds' changes are read again
   });
   if (DEBUG) window.__oc = { game, net, ents, input, cam, aim, hot, save, wsave, get player() { return player; }, world: () => world, getB, setBlock, placeBlock, breakBlock, hurt, enterBuild, enterWild, leaveToHaven, B,
     speed: 1, norender: false, breakTime, openDialog, closeDialog, BP,
